@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { Server } from 'socket.io';
 import { Game } from './game.js';
+import { SoloGame, MODES } from './solo.js';
 import { starsOf } from './balance.js';
 import { BROADCAST_HZ, TICK_HZ } from '../shared/constants.js';
 
@@ -38,10 +39,10 @@ app.get('/api/characters', (_req, res) => {
 app.get('/api/info', (_req, res) => res.json({ lanOrigin: lanOrigin(), publicUrl: process.env.PUBLIC_URL || null, hostKeyRequired: !!HOST_KEY }));
 
 // /play → play.html 처럼 확장자 없는 주소 지원
-const pages = new Set(['play', 'host', 'screen']);
+const pages = new Set(['play', 'host', 'screen', 'solo']);
 app.use((req, _res, next) => {
   const name = req.path.replace(/^\/|\/$/g, '');
-  if (pages.has(name)) req.url = `/${name}.html${req.url.slice(req.path.length)}`;
+  if (pages.has(name)) req.url = `/${name === 'solo' ? 'play' : name}.html${req.url.slice(req.path.length)}`; // /solo는 참가자 화면을 싱글플레이로
   next();
 });
 
@@ -142,6 +143,28 @@ const charIds = Object.keys(characters);
 game.botsCanAttack = true;
 game.syncFaces(); // 대기실 가장자리에 출제자 얼굴 (때려서 투표)
 
+// ---------- 싱글플레이: 소켓마다 독립된 게임 (/solo 네임스페이스) ----------
+const solos = new Map(); // 소켓 → SoloGame
+io.of('/solo').on('connection', (socket) => {
+  socket.emit('boot', BOOT);
+  const g = () => solos.get(socket);
+  socket.on('solo:start', (d, ack) => {
+    const mode = String(d?.mode), charId = characters[d?.charId] ? d.charId : Object.keys(characters)[0];
+    if (!MODES[mode]) return ack?.({ ok: false });
+    const sg = new SoloGame(characters, mode, String(d?.diff), { token: 'me', name: String(d?.name || '나').slice(0, 10), charId });
+    solos.set(socket, sg);
+    const p = sg.players.get(sg.me);
+    ack?.({ ok: true, token: p.id, name: p.name, charId: p.charId, cfg: p.cfg });
+  });
+  socket.on('solo:quit', () => solos.delete(socket));
+  socket.on('input', (i) => g()?.setInput('me', i));
+  socket.on('attack', (aim) => g()?.attack('me', aim));
+  socket.on('ult', (aim) => g()?.ult('me', aim));
+  socket.on('skill', () => g()?.skill('me'));
+  socket.on('aimq', (aim, ack) => { ack?.(g()?.aimPreview('me', aim) ?? null); });
+  socket.on('disconnect', () => solos.delete(socket));
+});
+
 // ---------- 루프 ----------
 let last = performance.now();
 setInterval(() => {
@@ -149,11 +172,13 @@ setInterval(() => {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   game.update(dt);
+  for (const sg of solos.values()) sg.update(dt);
 }, 1000 / TICK_HZ);
 
 let roundsSeen = 0, histSeen = 0;
 setInterval(() => {
   io.emit('state', { ...game.snapshot(), lb: game.leaderboard(), glb: game.gameBoard() }); // glb: 이번 게임 점수 (폰 좌측 상단)
+  for (const [sock, sg] of solos) sock.emit('state', { ...sg.snapshot(), lb: sg.leaderboard(), glb: sg.gameBoard() });
   if (game.rounds.length !== roundsSeen || game.histSeq !== histSeen) { roundsSeen = game.rounds.length; histSeen = game.histSeq; io.to('hosts').emit('host:info', game.hostInfo()); } // 시간이 다 돼서 끝난 경기도 진행자 화면 기록에 바로 반영
 }, 1000 / BROADCAST_HZ);
 

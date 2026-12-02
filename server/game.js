@@ -1376,7 +1376,8 @@ export class Game {
   /** 체력이 35% 아래면 도망(60% 회복할 때까지): 가까운 적에게서 멀어지고(벽·모서리는 피함), 안전하게 닿을 수 있는 하트가 있으면 그쪽으로, 달리기·대쉬·궁극기로 탈출. 구석에 몰리면 맞서 싸움 */
   _botFlee(p) {
     const c = p.cfg, ai = p.ai, fight = !!this.brawl; // 대난투·토너먼트: 도망보다 전투 — 거의 죽어갈 때(15%)만 잠깐 빠졌다가(35%) 다시 싸움
-    const lo = fight ? 0.15 : 0.35, hi = fight ? 0.35 : 0.6;
+    if (p.lv && !p.lv.flee) return false; // 쉬움: 도망 안 감
+    const smart = p.lv?.flee === 2, lo = fight ? (smart ? 0.3 : 0.15) : 0.35, hi = fight ? (smart ? 0.6 : 0.35) : 0.6; // 어려움: 일찍 빠져서 회복
     if (ai.fleeing ? p.hp >= c.hp * hi : p.hp > c.hp * lo) { ai.fleeing = false; return false; }
     const foes = this._enemies(p).filter((o) => !this._stealthed(o) && !o.stunned && Math.hypot(o.x - p.x, o.y - p.y) < 12);
     if (!foes.length && !ai.fleeing) return false;
@@ -1396,11 +1397,11 @@ export class Game {
     }
     let mx = fx, my = fy; const fl = Math.hypot(fx, fy) || 1; mx /= fl; my /= fl;
     if (heart) { const hx = (heart.x - p.x) / Math.max(0.1, hd), hy = (heart.y - p.y) / Math.max(0.1, hd); mx = mx * 0.4 + hx * 0.6; my = my * 0.4 + hy * 0.6; const l = Math.hypot(mx, my) || 1; mx /= l; my /= l; }
-    if (nearest && dn < 1.3 && Math.hypot(fx, fy) < 0.15 && this.botsCanAttack && p.botMode === 'aggro') { this._tryAttack(p, null); p.input = { mx: 0, my: 0, run: false }; return true; } // 막다른 곳이면 맞서 싸움
+    if (nearest && dn < 1.3 && Math.hypot(fx, fy) < 0.15 && this.botsCanAttack && p.botMode === 'aggro') { this._botAtk(p, nearest); p.input = { mx: 0, my: 0, run: false }; return true; } // 막다른 곳이면 맞서 싸움
     const canRun = c.skill?.type === 'run' && p.runGauge > 0.3 && !p.exhausted;
     p.input = { mx, my, run: canRun && !!nearest && dn < 6 };
     if (c.skill?.type === 'dash' && nearest && dn < 3 && this.t >= p.skillReadyAt) this.skill(p.id); // 대쉬로 거리 벌리기
-    if (nearest && ultReady(p) && dn <= (c.ult.range ?? 5) && p.botMode === 'aggro') this.ult(p.id, null);
+    if (nearest && p.botMode === 'aggro') this._botUlt(p, nearest, dn);
     return true;
   }
 
@@ -1452,6 +1453,44 @@ export class Game {
     } else p.input = dh > 0.4 ? { mx: (h.x - p.x) / dh, my: (h.y - p.y) / dh, run: false } : { mx: 0, my: 0, run: false };
   }
 
+  /** 봇 공격: 난이도(p.lv)에 따라 반응 지연·공격 빈도·조준 오차·예측 사격 */
+  _botAtk(p, target) {
+    const lv = p.lv;
+    if (!lv || !target) return this._tryAttack(p, null);
+    if (p.ai.tgt !== target.id) { p.ai.tgt = target.id; p.ai.seenAt = this.t; }
+    if (this.t - p.ai.seenAt < lv.react) return;
+    const a = p.cfg.attack, dx = target.x - p.x, dy = target.y - p.y, d = Math.hypot(dx, dy) || 1;
+    let aim = null;
+    if (lv.aimErr) { const ang = Math.atan2(dy, dx) + (Math.random() * 2 - 1) * lv.aimErr; aim = { x: Math.cos(ang), y: Math.sin(ang), m: Math.min(1, d / a.range) }; }
+    else if (lv.lead && a.projectile?.speed && target.moving) { // 어려움: 움직이는 방향을 예측
+      const T = d / a.projectile.speed, sp = target.cfg.walkSpeed * (target.running ? target.cfg.runSpeed / target.cfg.walkSpeed : 1);
+      const tx = dx + target.input.mx * sp * T, ty = dy + target.input.my * sp * T, l = Math.hypot(tx, ty) || 1;
+      aim = { x: tx / l, y: ty / l, m: Math.min(1, l / a.range) };
+    }
+    const before = p.nextAttackAt;
+    this._tryAttack(p, aim);
+    if (p.nextAttackAt !== before && lv.atk < 1) p.nextAttackAt += a.interval * (1 / lv.atk - 1); // 공격 빈도를 낮춤
+  }
+
+  /** 봇 궁극기: 쉬움은 거의 안 씀 · 보통은 사거리 안이면 · 어려움은 여럿 모였거나 마무리할 때 */
+  _botUlt(p, best, bd) {
+    if (!best || !ultReady(p)) return;
+    const R = p.cfg.ult.range ?? 5, lv = p.lv;
+    if (bd > R) return;
+    if (!lv || lv.ult === 1) return void this.ult(p.id, null);
+    if (lv.ult === 0) { if (Math.random() < 0.003) this.ult(p.id, null); return; }
+    const many = this._enemies(p).filter((o) => Math.hypot(o.x - p.x, o.y - p.y) <= R).length >= 2;
+    if (many || best.hp / best.cfg.hp < 0.4 || p.hp / p.cfg.hp < 0.3) this.ult(p.id, null);
+  }
+
+  /** 어려움: 쫓을 때 달리기·대쉬 */
+  _botChase(p, bd) {
+    if (!p.lv?.chase || !p.input) return;
+    const c = p.cfg, r = c.attack.range;
+    if (c.skill?.type === 'dash') { if (bd > r && bd < r + (c.skill.distance ?? 3) && this.t >= p.skillReadyAt) this.skill(p.id); }
+    else if (bd > r + 1 && p.runGauge > c.runGauge * 0.4 && !p.exhausted) p.input.run = true;
+  }
+
   _botThink(p) {
     if (p.stunned || p.botMode === 'idle') { p.input = { mx: 0, my: 0, run: false }; return; }
     if (p.botMode === 'guard') { this._guardThink(p); return; }
@@ -1485,13 +1524,13 @@ export class Game {
     if (this._botFlee(p)) return; // 체력이 낮으면 도망 + 하트 찾기
     const humans = this._enemies(p).filter((o) => !this._stealthed(o)); // 공격형 봇은 봇끼리도 서로 공격 (은신한 상대는 못 찾음)
     p.ai.greed ??= Math.random(); // 봇마다 욕심(0 싸움꾼 ~ 1 수집가): 동전을 노리는 거리와 쫓아가는 거리가 달라 흩어진다
-    const loot = p.botMode === 'idle' ? null : this._botPickup(p, p.botMode === 'aggro' ? 8 + p.ai.greed * 6 : 6); // 동전·아이템 줍기
+    const loot = p.botMode === 'idle' ? null : this._botPickup(p, (p.botMode === 'aggro' ? 8 + p.ai.greed * 6 : 6) * (p.lv?.loot ?? 1)); // 동전·아이템 줍기 (난이도별 범위)
     const toward = (t, d) => { p.input = { mx: (t.x - p.x) / d, my: (t.y - p.y) / d, run: false }; };
     if (p.botMode === 'aggro' && this.botsCanAttack && humans.length) {
-      let best = null, bd = Infinity;
+      let best = null, bd = Infinity, bs = Infinity;
       for (const o of humans) {
-        const d = Math.hypot(o.x - p.x, o.y - p.y);
-        if (d < bd) { best = o; bd = d; }
+        const d = Math.hypot(o.x - p.x, o.y - p.y), sc = p.lv?.focus ? d + 5 * (o.hp / o.cfg.hp) : d; // 어려움: 약한 적을 우선
+        if (sc < bs) { best = o; bd = d; bs = sc; }
       }
       const a = p.cfg.attack;
       const hold = a.type === 'melee' ? a.range * 0.85 : a.range * 0.8;
@@ -1501,11 +1540,11 @@ export class Game {
         p.ai.lastFight = this.t;
         if (this.t - p.ai.fightAt > 3.5 + p.ai.greed * 3) { p.ai.breakUntil = this.t + 3 + rand(0, 2); p.ai.fightAt = 0; }
         if (loot && loot.d < 3) toward(loot, loot.d); else p.input = bd > hold ? { mx: (best.x - p.x) / bd, my: (best.y - p.y) / bd, run: false } : { mx: 0, my: 0, run: false };
-        this._tryAttack(p, null);
-      } else if (loot) { toward(loot, loot.d); if (bd <= a.range) this._tryAttack(p, null); } // 싸울 상대가 멀거나 쉬는 중이면 동전부터 (지나가며 맞으면 때림)
-      else if (!onBreak && bd <= 2.5 + (1 - p.ai.greed) * 2.5 && this._crowd(best, p) < 2) toward(best, bd); // 가까울 때만, 이미 둘 넘게 붙어 있는 상대는 쫓지 않음
-      else { p.input = null; if (bd <= a.range) this._tryAttack(p, null); } // 아래 배회로
-      if (ultReady(p) && bd <= (p.cfg.ult.range ?? 5)) this.ult(p.id, null);
+        this._botAtk(p, best);
+      } else if (loot) { toward(loot, loot.d); if (bd <= a.range) this._botAtk(p, best); } // 싸울 상대가 멀거나 쉬는 중이면 동전부터 (지나가며 맞으면 때림)
+      else if (!onBreak && bd <= (p.lv?.chase ? 9 : 2.5 + (1 - p.ai.greed) * 2.5) && this._crowd(best, p) < (p.lv?.chase ? 3 : 2)) { toward(best, bd); this._botChase(p, bd); } // 가까울 때만, 이미 둘 넘게 붙어 있는 상대는 쫓지 않음 (어려움은 멀리까지 쫓음)
+      else { p.input = null; if (bd <= a.range) this._botAtk(p, best); } // 아래 배회로
+      this._botUlt(p, best, bd);
       if (p.input) return;
     } else if (loot) { toward(loot, loot.d); return; }
     if (p.botMode === 'aggro') { // 할 일이 없으면 맵 곳곳을 돌아다님 (한곳에 모여 있지 않도록)

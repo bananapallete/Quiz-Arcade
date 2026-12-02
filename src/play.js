@@ -7,12 +7,14 @@ import { ultNeedsAim } from '../shared/ultAim.js';
 import { mountQuizTop, renderQuizTop } from './quizTop.js';
 import { dragAim } from './aimDrag.js';
 import { BU, startWorld, WORLD_W, WORLD_H } from './world.js';
+import { mountSolo } from './soloUi.js';
 import { fmtScore, JOYSTICK_DEADZONE, PHASE } from '../shared/constants.js';
 
 const $ = (s) => document.querySelector(s);
 addBtnIcons();
 const qtop = mountQuizTop();
-const socket = io();
+const SOLO = location.pathname.replace(/\/$/, '') === '/solo'; // 싱글플레이: 나만의 판 (봇과 대결)
+const socket = SOLO ? io('/solo') : io();
 autoReload(socket);
 import { isMuted, setMuted, setMuffled, unlockAudio } from './sfx.js';
 import { mountFade } from './fade.js'; mountFade(socket);
@@ -127,6 +129,7 @@ socket.on('state', (s) => {
   scene.applyState(s);
   { const e = s.ev?.find((e) => e.e === 'ult' && e.id === ME); if (e) { ultAt = performance.now(); ultDir = PROJ_ULT.includes(e.t) ? { dx: e.dx, dy: e.dy } : null; } }
   hud(s); renderWatch(s);
+  if (SOLO && s.phase === PHASE.REVEAL && s.reveal?.solo) solo.showResult(s.reveal.solo);
 });
 // 조준 표시: 사거리·대상은 서버에 물어서(0.1초마다), 방향은 손가락을 따라 매 프레임 화면에서 바로 그림
 let aimBusy = false;
@@ -283,7 +286,7 @@ let picker = null, pickMode = 'join'; // join: 처음 입장 · change: 접속 �
 
 function applyJoin(res) {
   me = { token: res.token, name: res.name, charId: res.charId, skill: res.cfg?.skill?.type || 'run', ult: res.cfg?.ult };
-  ME = me.token; scene.focusId = ME; save(me);
+  ME = me.token; scene.focusId = ME; if (!SOLO) save(me);
   syncSkill(); $('#mename').textContent = res.name; $('#conn').hidden = true;
   $('#pick').hidden = true; $('#nick').hidden = true;
 }
@@ -297,12 +300,12 @@ function join(data) {
 async function ensurePicker() {
   if (picker) return;
   chars = await (await fetch('/api/characters')).json();
-  picker = mountPicker($('#pickroot'), chars, { spriteUrl: (sprite, m) => `/characters/${sprite}/${m}.png`, ultUrl: (id) => `/ult/${id}.mp4`, selected: me?.charId });
+  picker = mountPicker($('#pickroot'), chars, { spriteUrl: (sprite, m) => `/characters/${sprite}/${m}.png`, ultUrl: (id) => `/ult/${id}.mp4`, selected: SOLO ? soloChar() : me?.charId });
 }
 async function openPicker(mode) {
   pickMode = mode; await ensurePicker(); $('#pickname').value = me?.name || savedName();
-  if (me) picker.setValue(me.charId);
-  $('#pickgo').textContent = mode === 'join' ? '시작' : '선택'; $('#pick').hidden = false;
+  { const cur = SOLO ? soloChar() : me?.charId; if (cur) picker.setValue(cur); }
+  $('#pickgo').textContent = mode === 'join' && !SOLO ? '시작' : '선택'; $('#pick').hidden = false;
 }
 function nickDone() {
   const nm = nickIn.value.trim();
@@ -312,11 +315,12 @@ function nickDone() {
 }
 $('#nickgo').addEventListener('click', nickDone);
 nickIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') nickDone(); });
-$('#charbtn').addEventListener('click', () => openPicker('change'));
+$('#charbtn').addEventListener('click', () => { if (!SOLO) return openPicker('change'); socket.emit('solo:quit'); me = null; ME = null; resetControls(); solo.showMenu(); });
 $('#pickgo').addEventListener('click', () => {
   const id = picker.value(), nm = $('#pickname').value.trim();
   if (!nm) { $('#pickname').focus(); return; }
   if (nm !== savedName()) { try { localStorage.setItem(NAME_KEY, nm); } catch { /* 저장 불가 */ } if (me) socket.emit('rename', nm, () => { me.name = nm; $('#mename').textContent = nm; save(me); }); }
+  if (SOLO) { soloChar(id); $('#pick').hidden = true; solo.showMenu(); return; }
   if (pickMode === 'join') join({ name: savedName(), charId: id });
   else socket.emit('char', id, (r) => { if (!r?.ok) { $('#conn').hidden = false; $('#conn').textContent = r?.wait ? `${r.wait}초 후 변경` : '변경 실패'; setTimeout(() => { $('#conn').hidden = true; }, 1800); return; } if (r?.ok) { me.charId = id; me.skill = chars[id].skill || 'run'; me.ult = null; join({ token: me.token, name: me.name, charId: id }); } });
   $('#pick').hidden = true;
@@ -334,6 +338,7 @@ addEventListener('blur', resetControls);
 atk.addEventListener('lostpointercapture', () => { atkId = null; atkVec = { x: 0, y: 0 }; aim.style.opacity = 0; scene.setAimLocal(null); });
 socket.on('connect', () => {
   resetControls(); $('#conn').hidden = true;
+  if (SOLO) { me = null; ME = null; solo.hideAll(); if (savedName()) solo.showMenu(); else { $('#nick').hidden = false; setTimeout(() => nickIn.focus(), 50); } return; }
   const saved = me || load();
   if (saved?.token) join({ token: saved.token, name: saved.name, charId: saved.charId });
   else if (savedName()) { $('#nick').hidden = true; openPicker('join'); }
@@ -343,3 +348,13 @@ function resetMe() { save(null); try { localStorage.removeItem(NAME_KEY); } catc
 socket.on('kicked', resetMe);
 socket.on('disconnect', () => { resetControls(); $('#conn').hidden = false; $('#conn').textContent = '연결 끊김 · 다시 연결 중…'; });
 window.__world = scene;
+
+// ---------- 싱글플레이 ----------
+const SOLO_CHAR = 'solo_char';
+function soloChar(id) { if (id) { try { localStorage.setItem(SOLO_CHAR, id); } catch { /* 저장 불가 */ } return id; } try { return localStorage.getItem(SOLO_CHAR) || load()?.charId; } catch { return undefined; } }
+const solo = SOLO ? mountSolo({
+  onStart: ({ mode, diff }) => socket.emit('solo:start', { mode, diff, name: savedName(), charId: soloChar() }, (res) => { if (res?.ok) { solo.reset(); applyJoin(res); } else solo.showMenu(); }),
+  onChar: () => { solo.hideAll(); me = null; openPicker('change'); },
+  onMenu: () => { socket.emit('solo:quit'); me = null; ME = null; resetControls(); },
+}) : null;
+if (SOLO) setBtnLabel($('#charbtn'), '메뉴');
